@@ -35,6 +35,7 @@ from homeassistant.util import dt as dt_util
 
 from ._pyfamilysafety_compat import (
     apply_patches,
+    create_with_access_token,
     is_stale_roster_error,
     locks_unknown,
     set_locks_read,
@@ -138,7 +139,11 @@ ROSTER_NOTIFICATION_ID = "familysafety_roster_error"
 #: How long a refused Xbox Family Settings token is left alone before retrying.
 _XBOX_RETRY_SECONDS = 6 * 60 * 60
 #: Keys kept in the runtime credential store (the rotated mobile refresh token).
-_RUNTIME_AUTH_KEYS = frozenset({"anchor", CONF_REFRESH_TOKEN, "updated_at"})
+_RUNTIME_AUTH_KEYS = frozenset({
+    "anchor", CONF_REFRESH_TOKEN, "updated_at", "access_token", "access_expires_at",
+})
+#: A saved access token is used at the start only with at least this long left.
+_ACCESS_TOKEN_MIN_LEFT = 600
 #: Polls in a row a pending request must be missing before its id is forgotten.
 _REQUEST_FORGET_POLLS = 3
 #: Locks this integration holds on a platform, with the state before them.
@@ -609,12 +614,25 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._saved_screentime = merged
         await self._store.async_save(merged)
 
-    async def _async_persist_runtime_auth(self, *, refresh_token: str | None = None) -> None:
-        """Persist a rotated refresh token without modifying/reloading the config entry."""
+    async def _async_persist_runtime_auth(
+        self,
+        *,
+        refresh_token: str | None = None,
+        access_token: str | None = None,
+        access_expires_at: float | None = None,
+    ) -> None:
+        """Persist a rotated refresh token without modifying/reloading the config entry.
+
+        The access token and its end (epoch seconds) are kept with it, so a
+        start within its lifetime (24 h) needs no token refresh.
+        """
         next_state = dict(self._runtime_auth_state)
         next_state["anchor"] = self._entry_auth_anchor()
         if refresh_token:
             next_state[CONF_REFRESH_TOKEN] = refresh_token
+        if access_token and access_expires_at:
+            next_state["access_token"] = access_token
+            next_state["access_expires_at"] = round(access_expires_at)
         next_state["updated_at"] = dt_util.now().isoformat()
 
         comparable_old = {k: v for k, v in self._runtime_auth_state.items() if k != "updated_at"}
@@ -629,9 +647,31 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.api is None:
             return
         authenticator = self.api.api.authenticator
-        await self._async_persist_runtime_auth(
-            refresh_token=getattr(authenticator, "refresh_token", None)
+        access = getattr(authenticator, "_access_token", None) or getattr(
+            authenticator, "access_token", None
         )
+        expires = getattr(authenticator, "expires", None)
+        await self._async_persist_runtime_auth(
+            refresh_token=getattr(authenticator, "refresh_token", None),
+            access_token=access if isinstance(access, str) else None,
+            # pyfamilysafety keeps a naive local time (datetime.now() + expires_in).
+            access_expires_at=expires.timestamp() if isinstance(expires, datetime) else None,
+        )
+
+    def _saved_access_token(self, refresh_token: str) -> tuple[str, float] | None:
+        """The saved access token and its seconds left, if it goes with this refresh token."""
+        state = self._runtime_auth_state
+        access = state.get("access_token")
+        expires_at = state.get("access_expires_at")
+        if (
+            not isinstance(access, str)
+            or not access
+            or not isinstance(expires_at, (int, float))
+            or state.get(CONF_REFRESH_TOKEN) != refresh_token
+        ):
+            return None
+        left = expires_at - time.time()
+        return (access, left) if left > _ACCESS_TOKEN_MIN_LEFT else None
 
     def _runtime_refresh_token(self) -> str:
         return str(
@@ -645,11 +685,18 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.xbox_family.async_load()
         await self._async_take_xbox_sign_in_token()
         try:
-            self.api = await FamilySafety.create(
-                token=refresh_token,
-                use_refresh_token=True,
-                experimental=True,
-            )
+            saved = self._saved_access_token(refresh_token)
+            if saved is not None:
+                # Still valid: no token refresh at the start (it took 13.9 s once).
+                self.api = await create_with_access_token(
+                    refresh_token, saved[0], saved[1], experimental=True
+                )
+            else:
+                self.api = await FamilySafety.create(
+                    token=refresh_token,
+                    use_refresh_token=True,
+                    experimental=True,
+                )
             self.web_api = FamilySafetyWebAPI(
                 self.api.api.authenticator,
                 session=async_get_clientsession(self.hass),

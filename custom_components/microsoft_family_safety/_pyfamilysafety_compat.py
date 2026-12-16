@@ -57,10 +57,10 @@ import logging
 import time
 from typing import Any
 
-import aiohttp
 from datetime import date, time as dt_time
 from urllib.parse import quote_plus
 
+import aiohttp
 from pyfamilysafety import FamilySafety
 from pyfamilysafety import application as _pfs_application
 from pyfamilysafety import const as _pfs_const
@@ -75,6 +75,7 @@ from pyfamilysafety.authenticator.const import (
     USER_AGENT,
 )
 from pyfamilysafety.exceptions import HttpException, Unauthorized
+from pyfamilysafety.helpers import API_TIMEZONE, localise_datetime
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -99,8 +100,9 @@ _APP_PLATFORM_PATCH_MARKER = "_hafs_app_platform_patch"
 _APP_NAME_PATCH_MARKER = "_hafs_app_display_name_patch"
 _V4_OVERRIDES_PATCH_MARKER = "_hafs_v4_overrides_read_patch"
 _PARALLEL_ROSTER_PATCH_MARKER = "_hafs_parallel_roster_patch"
-_PARALLEL_PENDING_PATCH_MARKER = "_hafs_parallel_pending_patch"
 _PARALLEL_USAGE_PATCH_MARKER = "_hafs_parallel_usage_patch"
+#: Family members loaded at the same time at the start (each sends about six requests).
+MEMBER_CONCURRENCY = 3
 
 # pyfamilysafety endpoint key for the /v4 overrides read.
 _V4_OVERRIDES_ENDPOINT = "hafs_get_override_device_restrictions_v4"
@@ -642,12 +644,12 @@ def _patch_account_roster_tolerance() -> bool:
 
 
 def _patch_roster_parallel_members() -> bool:
-    """Load the family members together in ``FamilySafety.create``.
+    """Load the family members together, a few at a time, in ``Account.from_dict``.
 
-    1.1.2's ``Account.from_dict`` awaits each member's ``update()`` in turn,
-    so a start costs one full per-member load per child (#100), while
-    ``FamilySafety.update`` already gathers them. Same accounts, same order,
-    the first error still propagates.
+    1.1.2's ``from_dict`` awaits each member's ``update()`` in turn, so a start
+    costs one full member load per child (about 17 s for three children),
+    while ``FamilySafety.update`` already gathers them. Same accounts, same
+    order, and the first error still propagates (as upstream's #104, with a cap).
     """
     if getattr(Account.from_dict, _PARALLEL_ROSTER_PATCH_MARKER, False):
         return False
@@ -656,7 +658,7 @@ def _patch_roster_parallel_members() -> bool:
         cls, api: Any, raw_response: dict, experimental: bool
     ) -> list[Account]:
         accounts: list[Account] = []
-        for member in raw_response.get("members") or []:
+        for member in (raw_response or {}).get("members") or []:
             if not member.get("isDigitalSafetyEnabled"):
                 continue
             account = cls(api)
@@ -667,7 +669,13 @@ def _patch_roster_parallel_members() -> bool:
             account.surname = member.get("user").get("lastName")
             account.experimental = experimental
             accounts.append(account)
-        await asyncio.gather(*(account.update() for account in accounts))
+        limit = asyncio.Semaphore(MEMBER_CONCURRENCY)
+
+        async def load(account: Account) -> None:
+            async with limit:
+                await account.update()
+
+        await asyncio.gather(*(load(account) for account in accounts))
         return accounts
 
     setattr(_patched_from_dict, _PARALLEL_ROSTER_PATCH_MARKER, True)
@@ -675,43 +683,49 @@ def _patch_roster_parallel_members() -> bool:
     return True
 
 
-def _patch_create_parallel_pending() -> bool:
-    """Read the pending requests while the members load in ``create``.
+async def _async_load_family(family: FamilySafety, experimental: bool) -> FamilySafety:
+    """The roster and the pending requests of a new FamilySafety, read together."""
+    family.experimental = experimental
 
-    1.1.2 reads them only after every member (about 2 s at each start);
-    ``FamilySafety.update`` already gathers them with the members.
+    async def members() -> None:
+        accounts = await family.api.send_request("get_accounts")
+        family.accounts = await Account.from_dict(family.api, accounts.get("json"), experimental)
+
+    jobs = [members()]
+    if experimental:
+        jobs.append(family._get_pending_requests())
+    await asyncio.gather(*jobs)
+    return family
+
+
+async def create_with_access_token(
+    refresh_token: str,
+    access_token: str,
+    expires_in: float,
+    *,
+    experimental: bool = False,
+) -> FamilySafety:
+    """A FamilySafety on a saved access token that is still valid: no token refresh.
+
+    ``FamilySafety.create(use_refresh_token=True)`` refreshes the token every
+    time (13.9 s at one start). The token is refreshed as usual once it is
+    about to expire, and a 401 still forces one refresh and a retry
+    (_patched_send_request).
     """
-    if getattr(FamilySafety.create, _PARALLEL_PENDING_PATCH_MARKER, False):
-        return False
-
-    async def _patched_create(
-        cls, token, use_refresh_token: bool = False, experimental: bool = False
-    ) -> FamilySafety:
-        self = cls(await FamilySafetyAPI.create(token, use_refresh_token))
-        self.experimental = experimental
-
-        async def _members() -> None:
-            accounts = await self.api.send_request("get_accounts")
-            self.accounts = await Account.from_dict(
-                self.api, accounts.get("json"), experimental
-            )
-
-        jobs = [_members()]
-        if experimental:
-            jobs.append(self._get_pending_requests())
-        await asyncio.gather(*jobs)
-        return self
-
-    setattr(_patched_create, _PARALLEL_PENDING_PATCH_MARKER, True)
-    FamilySafety.create = classmethod(_patched_create)
-    return True
+    authenticator = Authenticator()
+    authenticator.refresh_token = refresh_token
+    _set_access_token(authenticator, access_token)
+    authenticator.expires = datetime.now() + timedelta(seconds=expires_in)
+    api = FamilySafetyAPI()
+    api.authenticator = authenticator
+    return await _async_load_family(FamilySafety(api), experimental)
 
 
 def _patch_parallel_usage_reports() -> bool:
-    """Read the device and app usage reports of a member together.
+    """Read a member's device and app usage reports together (upstream's #106).
 
-    1.1.2 sends them one after the other (about 0.7 s per child and poll).
-    Same requests; nothing is stored unless both succeed, as before.
+    1.1.2 sends them one after the other. Same requests; nothing is stored
+    unless both succeed, as before (the roster tolerance relies on that).
     """
     if getattr(Account.get_screentime_usage, _PARALLEL_USAGE_PATCH_MARKER, False):
         return False
@@ -803,9 +817,6 @@ def apply_patches(hass: HomeAssistant) -> None:
 
     if _patch_roster_parallel_members():
         applied.append("family members loaded together at start")
-
-    if _patch_create_parallel_pending():
-        applied.append("pending requests read during the start")
 
     if _patch_parallel_usage_reports():
         applied.append("device and app usage reports read together")
