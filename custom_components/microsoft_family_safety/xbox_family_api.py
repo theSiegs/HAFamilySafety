@@ -209,6 +209,8 @@ class XboxFamilyAPI:
         self._family: list[dict[str, Any]] | None = None
         self._family_at: datetime | None = None
         self._lock = asyncio.Lock()
+        #: Children are read together: one roster read serves all of them.
+        self._family_lock = asyncio.Lock()
         #: Day writes read the day, change it and send it back: one at a time,
         #: so a second write does not send back the day the first one changed.
         self._day_lock = asyncio.Lock()
@@ -465,6 +467,10 @@ class XboxFamilyAPI:
             raise XboxFamilyError(f"{method} {url} answered non-JSON") from err
 
     async def async_family(self) -> list[dict[str, Any]]:
+        async with self._family_lock:
+            return await self._async_family()
+
+    async def _async_family(self) -> list[dict[str, Any]]:
         now = dt_util.utcnow()
         if self._family is not None and self._family_at and now - self._family_at < _FAMILY_TTL:
             return self._family

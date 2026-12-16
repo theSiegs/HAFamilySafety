@@ -148,6 +148,20 @@ _STRICT_READ_TIMEOUT = 15
 #: Strict mode places one lock again at most this often, so a lock Microsoft
 #: keeps reporting as cancelled cannot turn into a write on every poll.
 _STRICT_REASSERT_COOLDOWN = timedelta(minutes=10)
+#: Children read at the same time in one poll (each sends about ten requests).
+_CHILD_CONCURRENCY = 3
+#: Until the first poll succeeds, it is tried again after these waits (seconds);
+#: after them the regular update interval takes over.
+_FIRST_REFRESH_RETRIES = (15, 30, 60, 120)
+
+
+async def _timed(label: str, awaitable: Any) -> Any:
+    """Await ``awaitable`` and log at debug how long it took (also when it fails)."""
+    started = time.monotonic()
+    try:
+        return await awaitable
+    finally:
+        _LOGGER.debug("%s took %.2f s", label, time.monotonic() - started)
 
 
 def _clock_to_minutes(value: Any) -> int:
@@ -378,6 +392,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: Whether the first successful update has run (it clears a stale
         #: "Authentication Required" notification left by a reauthentication).
         self._first_update_done = False
+        #: Set once a poll has succeeded: setup no longer waits for it (see
+        #: async_first_refresh_in_background), the services do.
+        self._first_data = asyncio.Event()
         #: "account|platform" -> the lock this integration holds there and
         #: the override in force before it (see async_lock_platform).
         self._hold_store: Store = Store(
@@ -414,6 +431,53 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._app_usage_tracker = AppUsageGrowthTracker()
         #: Limits and allowed hours changed for today only (today_only.py).
         self.today_only = TodayOnlyChanges(hass, self, entry.entry_id)
+
+    @property
+    def has_first_data(self) -> bool:
+        """Whether a poll has succeeded since this coordinator started.
+
+        Nothing restores data from an earlier run: any data is a poll's.
+        """
+        return self.data is not None or self._first_data.is_set()
+
+    async def async_wait_first_data(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for the first successful poll."""
+        if self.has_first_data:
+            return True
+        try:
+            await asyncio.wait_for(self._first_data.wait(), timeout)
+        except (TimeoutError, asyncio.TimeoutError):
+            return False
+        return True
+
+    async def async_first_refresh_in_background(self) -> None:
+        """The first poll, run after setup has returned.
+
+        Setup no longer waits for Microsoft (about ten requests per child).
+        Until this poll succeeds there is no data, so no child entity is
+        created (the registry shows them unavailable) and every service call
+        waits for it: nothing is written, and the locks already in force at
+        Microsoft stay as they are. The holds were loaded from the store
+        before setup returned, and strict mode checks them on this poll as on
+        every other. A failed first poll is tried again after
+        _FIRST_REFRESH_RETRIES, then the update interval takes over; a
+        refused sign-in starts the reauthentication instead (the
+        coordinator's own handling of ConfigEntryAuthFailed).
+        """
+        started = time.monotonic()
+        for wait in (*_FIRST_REFRESH_RETRIES, None):
+            await self.async_refresh()
+            if self.has_first_data:
+                _LOGGER.info(
+                    "Microsoft Family Safety: first data after %.1f s (%d children)",
+                    time.monotonic() - started,
+                    len((self.data or {}).get("accounts") or {}),
+                )
+                return
+            if wait is None or isinstance(self.last_exception, ConfigEntryAuthFailed):
+                return
+            _LOGGER.debug("First Microsoft Family Safety poll failed; retrying in %s s", wait)
+            await asyncio.sleep(wait)
 
     @property
     def xbox_features(self) -> bool:
@@ -2798,19 +2862,32 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.xbox_family.usable and time.monotonic() < self._xbox_retry_at:
             return None
         try:
-            xuid = await self._async_xbox_xuid(account)
+            label = f"xapprove read ({account.user_id})"
+            # The first one signs in to Xbox Live and reads the Xbox family.
+            xuid = await _timed(f"{label}: Xbox user id", self._async_xbox_xuid(account))
             if xuid is None:
                 return None
-            schedule = await self.xbox_family.async_get_schedule(xuid)
-            overrides = await self.xbox_family.async_get_overrides(xuid)
-            try:
-                usage = usage_today(
-                    await self.xbox_family.async_get_usage(xuid),
-                    dt_util.now().date().isoformat(),
-                )
-            except XboxFamilyError as err:
-                _LOGGER.debug("Could not read Xbox usage from xapprove: %s", err)
+            schedule, overrides, raw_usage = await asyncio.gather(
+                _timed(f"{label}: schedule", self.xbox_family.async_get_schedule(xuid)),
+                _timed(f"{label}: overrides", self.xbox_family.async_get_overrides(xuid)),
+                _timed(f"{label}: usage", self.xbox_family.async_get_usage(xuid)),
+                return_exceptions=True,
+            )
+            # The schedule and overrides must both answer (an auth error first);
+            # the usage may fail on its own.
+            for result in (schedule, overrides):
+                if isinstance(result, XboxFamilyAuthError):
+                    raise result
+            for result in (schedule, overrides):
+                if isinstance(result, BaseException):
+                    raise result
+            if isinstance(raw_usage, XboxFamilyError):
+                _LOGGER.debug("Could not read Xbox usage from xapprove: %s", raw_usage)
                 usage = None
+            elif isinstance(raw_usage, BaseException):
+                raise raw_usage
+            else:
+                usage = usage_today(raw_usage, dt_util.now().date().isoformat())
         except XboxFamilyAuthError as err:
             # The mobile token still works: a full reauthentication would not
             # necessarily fix this (the Xbox link from the sign-in can need
@@ -3735,37 +3812,41 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         if not self.web_api:
             return result
-        try:
-            result["web_browsing"] = await self.web_api.get_web_browsing_settings(account_id)
-        except Exception as err:
-            _LOGGER.debug("Could not fetch web browsing settings: %r", err)
-        try:
+        web_api = self.web_api
+
+        async def read(key: str, what: str, call: Callable[[], Any]) -> None:
+            # Independent reads, sent together; a failure leaves its key unset.
+            try:
+                result[key] = await _timed(f"Mobile read {what} ({account_id})", call())
+            except Exception as err:
+                _LOGGER.debug("Could not fetch %s: %r", what, err)
+
+        reads = [
+            read("web_browsing", "web browsing settings",
+                 lambda: web_api.get_web_browsing_settings(account_id)),
             # Fetched separately so age-rating and acquisition-policy state are
             # visible instead of exposing write-only services with no readback.
-            result["content_settings"] = await self.web_api.get_content_settings(account_id)
-        except Exception as err:
-            _LOGGER.debug("Could not fetch content settings: %r", err)
-        try:
-            result["app_limits_enabled"] = await self.web_api.get_app_limits_enabled(
-                account_id
-            )
-        except Exception as err:
-            _LOGGER.debug("Could not fetch the app limits switch: %r", err)
+            read("content_settings", "content settings",
+                 lambda: web_api.get_content_settings(account_id)),
+            read("app_limits_enabled", "the app limits switch",
+                 lambda: web_api.get_app_limits_enabled(account_id)),
+        ]
         if time.monotonic() >= self._web_activity_next.get(account_id, 0.0):
             self._web_activity_next[account_id] = time.monotonic() + 1800
-            try:
-                result["web_activity"] = await self.web_api.get_web_activity(account_id)
-            except Exception as err:
-                _LOGGER.debug("Could not fetch web activity: %r", err)
-        result["screentime_policy"] = await self._fetch_screentime_policy(account_id)
-        if self._mobile_only:
-            return result
-        try:
-            result["xbox_screentime_policy"] = (
-                await self.web_api.get_mobile_xbox_screentime_policy(account_id)
+            reads.append(read("web_activity", "web activity",
+                              lambda: web_api.get_web_activity(account_id)))
+        if not self._mobile_only:
+            reads.append(read("xbox_screentime_policy", "the Xbox schedule",
+                              lambda: web_api.get_mobile_xbox_screentime_policy(account_id)))
+
+        async def policy() -> None:
+            # Not caught here, as before: get_screentime_policy itself never raises.
+            result["screentime_policy"] = await _timed(
+                f"Mobile read the Windows schedule ({account_id})",
+                self._fetch_screentime_policy(account_id),
             )
-        except Exception as err:
-            _LOGGER.debug("Could not fetch the Xbox schedule: %r", err)
+
+        await asyncio.gather(*reads, policy())
         return result
 
     def _request_reauth(self, reason: str) -> None:
@@ -3873,11 +3954,16 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     async def _async_update_data(self) -> dict[str, Any]:
-        if self.api is None:
-            await self._async_setup_api()
+        poll_started = time.monotonic()
+        created = self.api is None
+        if created:
+            await _timed("Family Safety sign-in and family roster", self._async_setup_api())
         assert self.api is not None
         try:
-            await self.api.update()
+            # create() has just read every child (Account.update for each);
+            # reading them again at once repeats the same requests.
+            if not created:
+                await _timed("Family Safety roster update", self.api.update())
             if not getattr(self.api, "accounts", None):
                 self.api.accounts = []
             accounts_data: dict[str, Any] = {}
@@ -3888,7 +3974,30 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             xbox_read_at: dict[str, datetime] = {}
             new_accounts: dict[str, Account] = {}
             new_devices: dict[str, Device] = {}
-            for account in self.api.accounts:
+            limit = asyncio.Semaphore(_CHILD_CONCURRENCY)
+
+            async def read_child(account: Account) -> tuple[Any, ...]:
+                """One child's mobile and xapprove reads, together."""
+                account_id = account.user_id
+                async with limit:
+                    started = time.monotonic()
+                    xbox_fields: dict[str, Any] = {}
+                    read_at = dt_util.utcnow()
+                    web_data, xapprove = await asyncio.gather(
+                        self._fetch_web_api_data(account_id),
+                        self._async_fetch_xapprove(account, xbox_fields),
+                    )
+                    _LOGGER.debug(
+                        "Child %s read in %.2f s", account_id, time.monotonic() - started
+                    )
+                return web_data, xbox_fields, read_at, xapprove
+
+            child_reads = await asyncio.gather(
+                *(read_child(account) for account in self.api.accounts)
+            )
+            for account, (web_data, xbox_fields, xapprove_read_at, xapprove) in zip(
+                self.api.accounts, child_reads
+            ):
                 account_id, account_data = self._transform_account_data(account)
                 accounts_data[account_id] = account_data
                 new_accounts[account_id] = account
@@ -3897,7 +4006,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     devices_data[device_id] = device_data
                     accounts_data[account_id]["devices"].append(device_id)
                     new_devices[device_id] = device
-                web_data = await self._fetch_web_api_data(account_id)
                 # A transient failure of one endpoint must not turn an
                 # otherwise healthy entity into `unknown` for the next poll.
                 # Keep the previous successful value in memory until Microsoft
@@ -3910,9 +4018,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         web_data[key] = previous.get(key)
                 accounts_data[account_id].update(web_data)
                 # With the Xbox Family Settings sign-in linked, the Xbox
-                # schedule, lock state and play time come from xapprove.
-                xapprove_read_at = dt_util.utcnow()
-                xapprove = await self._async_fetch_xapprove(account, accounts_data[account_id])
+                # schedule, lock state and play time come from xapprove (read
+                # with the mobile reads above; its schedule wins over theirs).
+                accounts_data[account_id].update(xbox_fields)
                 accounts_data[account_id]["xbox_override"] = (
                     xapprove.get("override") if xapprove else None
                 )
@@ -3981,6 +4089,12 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Today-only changes from an earlier day (Home Assistant was down
             # at midnight, or the clock skipped it) are put back now.
             self.today_only.async_schedule_restore_due({str(k) for k in accounts_data})
+            _LOGGER.debug(
+                "Microsoft Family Safety poll took %.2f s (%d children)",
+                time.monotonic() - poll_started, len(accounts_data),
+            )
+            # The listeners run once the coordinator has stored this data.
+            self.hass.loop.call_soon(self._first_data.set)
             return {"accounts": accounts_data, "devices": devices_data, "pending_requests": pending}
         except HttpException as err:
             if "401" in str(err) or "authentication" in str(err).lower():
