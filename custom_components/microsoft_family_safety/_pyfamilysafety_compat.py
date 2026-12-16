@@ -57,7 +57,11 @@ import logging
 import time
 from typing import Any
 
+from datetime import date, time as dt_time
+from urllib.parse import quote_plus
+
 import aiohttp
+from pyfamilysafety import FamilySafety
 from pyfamilysafety import application as _pfs_application
 from pyfamilysafety import const as _pfs_const
 from pyfamilysafety.account import Account
@@ -70,6 +74,7 @@ from pyfamilysafety.authenticator.const import (
     USER_AGENT,
 )
 from pyfamilysafety.exceptions import HttpException, Unauthorized
+from pyfamilysafety.helpers import API_TIMEZONE, localise_datetime
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -93,6 +98,10 @@ _ROSTER_TOLERANCE_PATCH_MARKER = "_hafs_roster_tolerance_patch"
 _APP_PLATFORM_PATCH_MARKER = "_hafs_app_platform_patch"
 _APP_NAME_PATCH_MARKER = "_hafs_app_display_name_patch"
 _V4_OVERRIDES_PATCH_MARKER = "_hafs_v4_overrides_read_patch"
+_PARALLEL_ROSTER_PATCH_MARKER = "_hafs_parallel_roster_patch"
+_PARALLEL_USAGE_PATCH_MARKER = "_hafs_parallel_usage_patch"
+#: Family members loaded at the same time at the start (each sends about six requests).
+MEMBER_CONCURRENCY = 3
 
 # pyfamilysafety endpoint key for the /v4 overrides read.
 _V4_OVERRIDES_ENDPOINT = "hafs_get_override_device_restrictions_v4"
@@ -633,6 +642,146 @@ def _patch_account_roster_tolerance() -> bool:
     return True
 
 
+def _patch_roster_parallel_members() -> bool:
+    """Load the family members together, a few at a time, in ``Account.from_dict``.
+
+    1.1.2's ``from_dict`` awaits each member's ``update()`` in turn, so a start
+    costs one full member load per child (about 17 s for three children),
+    while ``FamilySafety.update`` already gathers them. Same accounts, same
+    order, and the first error still propagates (as upstream's #104, with a cap).
+    """
+    if getattr(Account.from_dict, _PARALLEL_ROSTER_PATCH_MARKER, False):
+        return False
+
+    async def _patched_from_dict(
+        cls, api: Any, raw_response: dict, experimental: bool
+    ) -> list[Account]:
+        accounts: list[Account] = []
+        for member in (raw_response or {}).get("members") or []:
+            if not member.get("isDigitalSafetyEnabled"):
+                continue
+            account = cls(api)
+            account.user_id = member.get("id")
+            account.role = member.get("role")
+            account.profile_picture = member.get("profilePicUrl")
+            account.first_name = member.get("user").get("firstName")
+            account.surname = member.get("user").get("lastName")
+            account.experimental = experimental
+            accounts.append(account)
+        limit = asyncio.Semaphore(MEMBER_CONCURRENCY)
+
+        async def load(account: Account) -> None:
+            async with limit:
+                await account.update()
+
+        await asyncio.gather(*(load(account) for account in accounts))
+        return accounts
+
+    setattr(_patched_from_dict, _PARALLEL_ROSTER_PATCH_MARKER, True)
+    Account.from_dict = classmethod(_patched_from_dict)
+    return True
+
+
+async def _async_load_family(family: FamilySafety, experimental: bool) -> FamilySafety:
+    """The roster and the pending requests of a new FamilySafety, read together."""
+    family.experimental = experimental
+
+    async def members() -> None:
+        accounts = await family.api.send_request("get_accounts")
+        family.accounts = await Account.from_dict(family.api, accounts.get("json"), experimental)
+
+    jobs = [members()]
+    if experimental:
+        jobs.append(family._get_pending_requests())
+    await asyncio.gather(*jobs)
+    return family
+
+
+async def create_with_access_token(
+    refresh_token: str,
+    access_token: str,
+    expires_in: float,
+    *,
+    experimental: bool = False,
+) -> FamilySafety:
+    """A FamilySafety on a saved access token that is still valid: no token refresh.
+
+    ``FamilySafety.create(use_refresh_token=True)`` refreshes the token every
+    time (13.9 s at one start). The token is refreshed as usual once it is
+    about to expire, and a 401 still forces one refresh and a retry
+    (_patched_send_request).
+    """
+    authenticator = Authenticator()
+    authenticator.refresh_token = refresh_token
+    _set_access_token(authenticator, access_token)
+    authenticator.expires = datetime.now() + timedelta(seconds=expires_in)
+    api = FamilySafetyAPI()
+    api.authenticator = authenticator
+    return await _async_load_family(FamilySafety(api), experimental)
+
+
+def _patch_parallel_usage_reports() -> bool:
+    """Read a member's device and app usage reports together (upstream's #106).
+
+    1.1.2 sends them one after the other. Same requests; nothing is stored
+    unless both succeed, as before (the roster tolerance relies on that).
+    """
+    if getattr(Account.get_screentime_usage, _PARALLEL_USAGE_PATCH_MARKER, False):
+        return False
+
+    async def _patched_get_screentime_usage(
+        self: Account,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        device_count: int = 4,
+        platform: str = "ALL",
+    ) -> dict:
+        default = start_time is None or end_time is None
+        if start_time is None:
+            start_time = localise_datetime(
+                datetime.combine(date.today(), dt_time(0, 0, 0), tzinfo=API_TIMEZONE)
+            )
+        if end_time is None:
+            end_time = localise_datetime(
+                datetime.combine(date.today(), dt_time(23, 59, 59), tzinfo=API_TIMEZONE)
+            )
+        begin = quote_plus(start_time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        end = quote_plus(end_time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        headers = {"Plat-Info": platform}
+        device_usage, application_usage = await asyncio.gather(
+            self._api.send_request(
+                endpoint="get_user_device_screentime_usage",
+                headers=headers,
+                USER_ID=self.user_id,
+                BEGIN_TIME=begin,
+                END_TIME=end,
+                DEVICE_COUNT=device_count,
+            ),
+            self._api.send_request(
+                endpoint="get_user_app_screentime_usage",
+                headers=headers,
+                USER_ID=self.user_id,
+                BEGIN_TIME=begin,
+                END_TIME=end,
+            ),
+        )
+        if not default:
+            return {
+                "devices": device_usage.get("json"),
+                "applications": application_usage.get("json"),
+            }
+        self.screentime_usage = device_usage.get("json")
+        aggregates = self.screentime_usage["deviceUsageAggregates"]
+        self.today_screentime_usage = aggregates["totalScreenTime"]
+        self.average_screentime_usage = aggregates["dailyAverage"]
+        self.application_usage = application_usage.get("json")
+        return self.screentime_usage
+
+    setattr(_patched_get_screentime_usage, _PARALLEL_USAGE_PATCH_MARKER, True)
+    Account.get_screentime_usage = _patched_get_screentime_usage
+    return True
+
+
 def apply_patches(hass: HomeAssistant) -> None:
     """Apply the pyfamilysafety compatibility patches (idempotent)."""
     set_shared_session(async_get_clientsession(hass))
@@ -664,6 +813,12 @@ def apply_patches(hass: HomeAssistant) -> None:
 
     if _patch_v4_overrides_read():
         applied.append("v4 device-limits overrides read")
+
+    if _patch_roster_parallel_members():
+        applied.append("family members loaded together at start")
+
+    if _patch_parallel_usage_reports():
+        applied.append("device and app usage reports read together")
 
     if applied:
         _LOGGER.debug(
