@@ -54,6 +54,7 @@ import asyncio
 from datetime import datetime, timedelta
 import inspect
 import logging
+import time
 from typing import Any
 
 import aiohttp
@@ -344,6 +345,26 @@ _original_send_request = FamilySafetyAPI.send_request
 
 
 async def _patched_send_request(
+    self: FamilySafetyAPI,
+    endpoint: str,
+    body: object = None,
+    headers: dict | None = None,
+    platform: str | None = None,
+    **kwargs: Any,
+):
+    """pyfamilysafety's request, timed at debug (startup measurements)."""
+    started = time.monotonic()
+    try:
+        return await _send_request_retrying(
+            self, endpoint, body=body, headers=headers, platform=platform, **kwargs
+        )
+    finally:
+        _LOGGER.debug(
+            "pyfamilysafety %s took %.2f s", endpoint, time.monotonic() - started
+        )
+
+
+async def _send_request_retrying(
     self: FamilySafetyAPI,
     endpoint: str,
     body: object = None,

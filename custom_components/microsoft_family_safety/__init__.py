@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from functools import wraps
 import logging
+from typing import Any
 
 import voluptuous as vol
 
@@ -14,8 +16,6 @@ from homeassistant.core import (
     SupportsResponse,
 )
 from homeassistant.exceptions import (
-    ConfigEntryAuthFailed,
-    ConfigEntryNotReady,
     HomeAssistantError,
     ServiceValidationError,
 )
@@ -243,6 +243,42 @@ SERVICE_SYNC_SITE_LIST_SCHEMA = child_schema({
 _ADMIN_SERVICES = frozenset({SERVICE_SYNC_SITE_LIST, SERVICE_GET_SITES})
 
 
+#: How long a service call made while the first poll runs waits for its data.
+FIRST_DATA_WAIT = 120
+
+
+def _after_first_data(hass: HomeAssistant, handler):
+    """Run a service only once the entries have read their data from Microsoft.
+
+    Setup returns before the first poll (see async_setup_entry). A call made
+    meanwhile waits for it, up to FIRST_DATA_WAIT seconds; then, if the entry
+    it goes to still has no data (Microsoft unreachable), it is refused and
+    nothing is written: a lock is never sent half-informed, and no unlock or
+    resume can lift a lock in force without the state it puts back.
+    """
+
+    @wraps(handler)
+    async def wait_then_run(call: ServiceCall) -> Any:
+        coordinators = [
+            c for c in hass.data.get(DOMAIN, {}).values()
+            if isinstance(c, FamilySafetyDataUpdateCoordinator)
+        ]
+        deadline = hass.loop.time() + FIRST_DATA_WAIT
+        for coordinator in coordinators:
+            await coordinator.async_wait_first_data(max(0.0, deadline - hass.loop.time()))
+        return await handler(call)
+
+    return wait_then_run
+
+
+def _require_first_data(coordinator: FamilySafetyDataUpdateCoordinator) -> None:
+    if not getattr(coordinator, "has_first_data", True):
+        raise HomeAssistantError(
+            "Microsoft Family Safety has not read its data from Microsoft yet "
+            "(still starting, or Microsoft is unreachable); nothing was changed"
+        )
+
+
 def _get_coordinator(
     hass: HomeAssistant, account_id: str | None = None
 ) -> FamilySafetyDataUpdateCoordinator | None:
@@ -273,19 +309,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # And the app states pause_app saved, for resume_app.
     await coordinator.app_pauser.async_load()
 
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed:
-        # Real auth failure — let HA trigger reauth flow
-        raise
-    except Exception as err:
-        _LOGGER.warning("Microsoft Family Safety not ready, will retry: %s", err)
-        raise ConfigEntryNotReady from err
-
+    # The holds (locks this integration placed), extra time and restore
+    # points are loaded above, before anything else runs. The first poll is
+    # not awaited here: it took over a minute of Home Assistant's start
+    # (about ten requests per child). Until it succeeds no child entity
+    # exists (the registry shows them unavailable) and the services wait for
+    # it; the locks in force at Microsoft are untouched meanwhile.
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_first_refresh_in_background(),
+        f"{DOMAIN} first refresh",
+    )
 
     # The dashboard cards are a convenience: a failure there must not stop the integration.
     try:
@@ -448,7 +486,7 @@ def _register_services(hass: HomeAssistant) -> None:
          lambda d: (d["account_id"], d["url"], d["max_domains"], d["stop"])),
     ]
 
-    def make_handler(method_name, extract_args, per_child, admin_only=False):
+    def make_handler(method_name, extract_args, per_child, admin_only=False, waits=True):
         async def handler(call: ServiceCall) -> dict | None:
             if admin_only:
                 await async_require_admin(hass, call)
@@ -459,6 +497,8 @@ def _register_services(hass: HomeAssistant) -> None:
             coordinator = _get_coordinator(hass, data.get("account_id"))
             if coordinator is None:
                 raise HomeAssistantError("No Microsoft Family Safety coordinator available")
+            if waits:
+                _require_first_data(coordinator)
             try:
                 result = await getattr(coordinator, method_name)(*extract_args(data))
             except HomeAssistantError:
@@ -487,7 +527,8 @@ def _register_services(hass: HomeAssistant) -> None:
         )
 
     hass.services.async_register(
-        DOMAIN, SERVICE_PROBE_APP_POLICY, guard_service(hass, probe_app_policy),
+        DOMAIN, SERVICE_PROBE_APP_POLICY,
+        guard_service(hass, _after_first_data(hass, probe_app_policy)),
         schema=SERVICE_PROBE_APP_POLICY_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
@@ -515,7 +556,8 @@ def _register_services(hass: HomeAssistant) -> None:
     )
 
     hass.services.async_register(
-        DOMAIN, SERVICE_PROBE_XBOX_SCHEDULE, guard_service(hass, probe_xbox_schedule),
+        DOMAIN, SERVICE_PROBE_XBOX_SCHEDULE,
+        guard_service(hass, _after_first_data(hass, probe_xbox_schedule)),
         schema=SERVICE_PROBE_XBOX_SCHEDULE_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
@@ -526,9 +568,12 @@ def _register_services(hass: HomeAssistant) -> None:
             SERVICE_DENY_REQUEST_SCHEMA,
             SERVICE_REQUEST_REAUTH_SCHEMA,
         )
+        # request_reauth must work while the first poll fails on the sign-in.
+        waits = name != SERVICE_REQUEST_REAUTH
+        handler = make_handler(method, extract, per_child, name in _ADMIN_SERVICES, waits)
         hass.services.async_register(
             DOMAIN, name, guard_service(
-                hass, make_handler(method, extract, per_child, name in _ADMIN_SERVICES)
+                hass, _after_first_data(hass, handler) if waits else handler
             ),
             schema=schema,
             supports_response=(
@@ -546,6 +591,7 @@ def _register_services(hass: HomeAssistant) -> None:
             coordinator = _get_coordinator(hass, account_id)
             if coordinator is None:
                 raise HomeAssistantError("No Microsoft Family Safety coordinator available")
+            _require_first_data(coordinator)
             try:
                 return await getattr(coordinator, method_name)(
                     account_id, call.data.get("apps")
@@ -563,7 +609,9 @@ def _register_services(hass: HomeAssistant) -> None:
         (SERVICE_RESUME_APP, SERVICE_RESUME_APP_SCHEMA, "async_resume_app"),
     ):
         hass.services.async_register(
-            DOMAIN, name, guard_service(hass, make_response_handler(method)),
+            DOMAIN, name, guard_service(
+                hass, _after_first_data(hass, make_response_handler(method))
+            ),
             schema=schema, supports_response=SupportsResponse.OPTIONAL,
         )
 
