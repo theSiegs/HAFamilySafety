@@ -242,7 +242,8 @@ SERVICE_SYNC_SITE_LIST_SCHEMA = child_schema({
 _ADMIN_SERVICES = frozenset({SERVICE_SYNC_SITE_LIST, SERVICE_GET_SITES})
 
 
-#: How long a service call made while the first poll runs waits for its data.
+#: How long a service call made while the first poll runs waits for its data
+#: (a failed poll with no data yet ends the wait at once).
 FIRST_DATA_WAIT = 120
 
 
@@ -250,8 +251,10 @@ def _after_first_data(hass: HomeAssistant, handler):
     """Run a service only once the entries have read their data from Microsoft.
 
     Setup returns before the first poll (see async_setup_entry). A call made
-    meanwhile waits for it, up to FIRST_DATA_WAIT seconds; then, if the entry
-    it goes to still has no data (Microsoft unreachable), it is refused and
+    while that poll is still to run or running waits for it, up to
+    FIRST_DATA_WAIT seconds; once a poll has failed and none is running
+    (Microsoft unreachable, a retry pending, a refused sign-in) it waits no
+    longer. If the entry it goes to still has no data, it is refused and
     nothing is written: a lock is never sent half-informed, and no unlock or
     resume can lift a lock in force without the state it puts back.
     """

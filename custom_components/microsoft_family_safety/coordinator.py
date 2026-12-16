@@ -34,6 +34,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from ._pyfamilysafety_compat import (
+    TokenRefreshUnavailable,
     apply_patches,
     create_with_access_token,
     is_stale_roster_error,
@@ -397,9 +398,14 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: Whether the first successful update has run (it clears a stale
         #: "Authentication Required" notification left by a reauthentication).
         self._first_update_done = False
-        #: Set once a poll has succeeded: setup no longer waits for it (see
-        #: async_first_refresh_in_background), the services do.
-        self._first_data = asyncio.Event()
+        #: Setup no longer waits for the first poll (see
+        #: async_first_refresh_in_background); the services do, but only while
+        #: a poll is running: once one has failed with no data yet, a call is
+        #: refused at once (async_wait_first_data).
+        self._poll_in_flight = False
+        self._last_poll_failed = False
+        #: Set when a poll ends (either way), cleared when one starts.
+        self._poll_settled = asyncio.Event()
         #: "account|platform" -> the lock this integration holds there and
         #: the override in force before it (see async_lock_platform).
         self._hold_store: Store = Store(
@@ -441,18 +447,34 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def has_first_data(self) -> bool:
         """Whether a poll has succeeded since this coordinator started.
 
-        Nothing restores data from an earlier run: any data is a poll's.
+        Nothing restores data from an earlier run: any data is a poll's. Only
+        the stored data counts, so nothing sees "data in" before the
+        coordinator has stored it.
         """
-        return self.data is not None or self._first_data.is_set()
+        return self.data is not None
 
     async def async_wait_first_data(self, timeout: float) -> bool:
-        """Wait up to ``timeout`` seconds for the first successful poll."""
-        if self.has_first_data:
-            return True
-        try:
-            await asyncio.wait_for(self._first_data.wait(), timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            return False
+        """Wait up to ``timeout`` seconds for the first successful poll.
+
+        Waits only while that poll can still bring the data: before the first
+        poll has run, and while one is running. When the last poll failed and
+        none is running (Microsoft unreachable, between the retries, or a
+        refused sign-in) it answers False at once, so a call is refused
+        straight away instead of after the whole wait.
+        """
+        deadline = self.hass.loop.time() + timeout
+        while not self.has_first_data:
+            if self._last_poll_failed and not self._poll_in_flight:
+                return False
+            remaining = deadline - self.hass.loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(self._poll_settled.wait(), remaining)
+            except (TimeoutError, asyncio.TimeoutError):
+                return False
+            if not self._poll_in_flight:
+                self._poll_settled.clear()
         return True
 
     async def async_first_refresh_in_background(self) -> None:
@@ -701,6 +723,8 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # refresh. Persist a rotated token immediately so even a restart
             # during the first data poll can recover with the newest credential.
             await self._async_persist_current_auth()
+        except TokenRefreshUnavailable as err:
+            raise UpdateFailed(f"Microsoft sign-in service unavailable: {err}") from err
         except HttpException as err:
             text = str(err).lower()
             # A roster resolution 404 is NOT an auth problem. Microsoft returns
@@ -4001,6 +4025,26 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """One poll, with the state async_wait_first_data goes by.
+
+        The coordinator stores the returned data right after this returns,
+        with no await in between, so a waiter woken here sees it stored.
+        """
+        self._poll_in_flight = True
+        self._poll_settled.clear()
+        try:
+            data = await self._async_poll()
+        except BaseException:
+            self._last_poll_failed = True
+            raise
+        else:
+            self._last_poll_failed = False
+            return data
+        finally:
+            self._poll_in_flight = False
+            self._poll_settled.set()
+
+    async def _async_poll(self) -> dict[str, Any]:
         poll_started = time.monotonic()
         created = self.api is None
         if created:
@@ -4140,9 +4184,11 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Microsoft Family Safety poll took %.2f s (%d children)",
                 time.monotonic() - poll_started, len(accounts_data),
             )
-            # The listeners run once the coordinator has stored this data.
-            self.hass.loop.call_soon(self._first_data.set)
             return {"accounts": accounts_data, "devices": devices_data, "pending_requests": pending}
+        except TokenRefreshUnavailable as err:
+            # Microsoft's sign-in service is down or garbled: not a refused
+            # sign-in. Fail this poll; the next one tries again.
+            raise UpdateFailed(f"Microsoft sign-in service unavailable: {err}") from err
         except HttpException as err:
             if "401" in str(err) or "authentication" in str(err).lower():
                 if not self._is_retrying_auth:
