@@ -179,7 +179,6 @@ Service call / entity write
 | Update interval (seconds) | 30 – 3600 | 300 (5 min) | |
 | Monitored platforms | Windows / Xbox / Mobile | Windows | One lock switch per platform. Xbox also adds the Xbox entities, see [below](#xbox) |
 | Users allowed to control Microsoft Family Safety | list of Home Assistant users | *(empty: everybody)* | See [Who can control the integration](#who-can-control-the-integration) |
-| App usage sensors per child | 0 – 30 | 0 (off) | How many of each child's most used apps today get an [App Usage](#sensors--per-child-account) sensor; also turns on the [`microsoft_family_safety_app_usage`](#events) event |
 | Strict mode | on / off | off | Places a `lock_platform` lock again when it is cancelled elsewhere; see [Strict mode](#strict-mode) |
 | Allow insecure local HTTP authentication (testing only) | on / off | off | See below |
 | Link the Xbox Family Settings sign-in | on / off | off | Only with Xbox ticked; for when the Connection sensor shows `xbox_family: not_linked`. Opens a Microsoft sign-in through the same temporary proxy as the setup, which picks up the result itself: sign in, close the window, done. A passkey does not work through the proxy (it is tied to Microsoft's address), here or in the main sign-in: choose *Sign in another way*. Without an HTTPS URL (or the local HTTP option below), or if the sign-in does not finish within 10 minutes, you paste the address of the blank page Microsoft ends on instead |
@@ -251,7 +250,7 @@ For one child with no per-app switches, an account with Windows monitoring enabl
 
 | Platform | Count | What |
 |----------|-------|------|
-| `sensor` | 8 – 11 | Screen Time, Account Info, Applications, Pending Requests, Web Filter, Websites Visited, Screen Time Policy, Windows Time Remaining (+ Balance when the account exposes one, + Xbox Screen Time and Xbox Time Remaining with Xbox data, + App Usage sensors when turned on) |
+| `sensor` | 8 – 11 | Screen Time, Account Info, Applications, Pending Requests, Web Filter, Websites Visited, Screen Time Policy, Windows Time Remaining (+ Balance when the account exposes one, + Xbox Screen Time and Xbox Time Remaining with Xbox data) |
 | `binary_sensor` | 2 (+2 Xbox) | Windows Allowed Now, Windows Downtime Active, plus the same two for the Xbox once its schedule is read |
 | `switch` | 5 + platforms + apps | Account Lock, Screen Time Limits, Xbox Screen Time Limits, App Limits, Web Filtering, one Platform Lock per monitored platform, one per application |
 | `button` | 2 | Approve Request, Deny Request |
@@ -269,7 +268,6 @@ A typical single-child setup with a full app list lands around 85-90 entities.
 | Screen Time | `sensor.{prefix}_screen_time` | Minutes used today | `formatted_time`, `hours`, `minutes`, `average_screentime`, `date`, `raw_microsoft_minutes`, `last_api_poll`, `update_interval_seconds`, `apps` (the apps used today, see below) |
 | Account Info | `sensor.{prefix}_account_info` | Full name | `user_id`, `first_name`, `surname`, `profile_picture`, `device_count` |
 | Applications | `sensor.{prefix}_applications` | App count | `blocked_count`, `blocked_apps` (up to 20 names), `top_apps` (the 5 most used today), `applications` (every app as Microsoft lists it: `app_id`, `app_name`, `blocked`, `icon`, `usage_minutes`, plus today's `limit_minutes`, null without a limit, `limit_start` / `limit_end` as "HH:MM" when the limit has an allowed window, and `limit_enabled`), `apps` (every app, see below), `paused_apps` (apps paused by `pause_app`: `app_id`, `app_name`, `paused`: `ours` while still blocked, `parent` once someone unblocked them). `applications`, `apps` and `paused_apps` are not stored in the history database: with icons the list can exceed its size limit |
-| App Usage | `sensor.{prefix}_{app}_usage` | Minutes the app was used today | `app_id`, `app_name`, `platform`, `blocked`. Opt-in: only with **App usage sensors per child** above 0, for each child's most used apps today, up to that number. An app keeps its sensor once it has one |
 | Balance | `sensor.{prefix}_balance` | Account balance | *(monetary sensor, only if available)* |
 | Pending Requests | `sensor.{prefix}_pending_requests` | Request count | `requests` |
 | Web Filter | `sensor.{prefix}_web_filter` | enabled / disabled / unknown | `blockedSites`, `allowedSites`, `blocked_site_count`, `allowed_site_count`, `contentRatingAge`, `content_settings`, `max_age_rating`, `acquisition_policy` |
@@ -364,29 +362,6 @@ One entity per day of the week (Sunday through Saturday). Adjustable directly fr
 One start/end pair per day of the week, editable from the UI with optimistic updates.
 
 > **The `time.*_end` entities are now populated.** They existed before but stayed `unknown` on many accounts because the end of the allowed window was not parsed from Microsoft's response. Interval parsing now reads the `timeline` array and the *last* allowed interval, so both ends of the window are correct. Microsoft's `24:00:00` end-of-day value is clamped to `23:59`.
-
-### Events
-
-| Event | When | Data |
-|-------|------|------|
-| `microsoft_family_safety_request` | A new pending request (more time, an app) appears. Checked on every update; the first update after a start only sets the baseline, and a request must be missing for three updates in a row before it counts as new again | `entry_id`, `account_id`, `first_name`, `request_id`, `type`, `platform`, `app_id`, `app_name`, `requested_time` (as Microsoft gives it) |
-| `microsoft_family_safety_app_usage` | An app's minutes today grew between two updates (at least 0.5 min). Only with **App usage sensors per child** above 0. The first update of a day, or after a restart, only sets the baseline | `entry_id`, `account_id`, `first_name`, `app_id`, `app_name`, `platform`, `grew_minutes`, `today_minutes` |
-| `microsoft_family_safety_request_resolved` | A pending request left the list. Answered with `approve_request` / `deny_request`: on the next update, with `via: service`, `outcome` (`approved` / `denied`) and `minutes`. Answered elsewhere (the Family Safety app): once it has been gone for three updates in a row, with `via: app` and `outcome: unknown` (the mobile API does not say how) | `entry_id`, `account_id`, `request_id`, `outcome`, `minutes`, `via` |
-
-```yaml
-automation:
-  - alias: "Tell me about new requests"
-    trigger:
-      - platform: event
-        event_type: microsoft_family_safety_request
-    action:
-      - action: notify.mobile_app_your_phone
-        data:
-          message: >
-            {{ trigger.event.data.first_name }} asks for
-            {{ trigger.event.data.app_name or 'more screen time' }}
-            ({{ trigger.event.data.platform }}).
-```
 
 ---
 

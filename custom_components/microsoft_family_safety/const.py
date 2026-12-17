@@ -56,14 +56,6 @@ DEFAULT_XBOX_FEATURES: Final = True
 CONF_STRICT_MODE: Final = "strict_mode"
 DEFAULT_STRICT_MODE: Final = False
 EVENT_LOCK_REASSERTED: Final = f"{DOMAIN}_lock_reasserted"
-#: Fired once for each pending request (more time, an app) that appears.
-EVENT_REQUEST: Final = f"{DOMAIN}_request"
-#: Fired once when a pending request leaves the list (answered here or in the app).
-EVENT_REQUEST_RESOLVED: Final = f"{DOMAIN}_request_resolved"
-# Per-app usage sensors (app_usage.py): how many of each child's most used
-# apps get one. 0 = off, which also turns the app usage event off.
-CONF_APP_USAGE_SENSORS: Final = "app_usage_sensors"
-DEFAULT_APP_USAGE_SENSORS: Final = 0
 
 # Days of week, in Microsoft API order (index 0 = Sunday)
 DAY_KEYS: Final = [
@@ -152,9 +144,6 @@ SERVICE_ADD_TIME_BONUS: Final = "add_time_bonus"
 SERVICE_CANCEL_TIME_BONUS: Final = "cancel_time_bonus"
 SERVICE_RESTORE_TODAY_ONLY: Final = "restore_today_only"
 SERVICE_SYNC_SITE_LIST: Final = "sync_site_list"
-SERVICE_PROBE_APP_POLICY: Final = "probe_app_policy"
-SERVICE_PROBE_XBOX_SCHEDULE: Final = "probe_xbox_schedule"
-SERVICE_PROBE_XBOX_UNLINK: Final = "probe_xbox_unlink"
 
 ALL_SERVICES: Final = [
     SERVICE_BLOCK_APP,
@@ -183,9 +172,6 @@ ALL_SERVICES: Final = [
     SERVICE_CANCEL_TIME_BONUS,
     SERVICE_RESTORE_TODAY_ONLY,
     SERVICE_SYNC_SITE_LIST,
-    SERVICE_PROBE_APP_POLICY,
-    SERVICE_PROBE_XBOX_SCHEDULE,
-    SERVICE_PROBE_XBOX_UNLINK,
 ]
 
 # Platforms

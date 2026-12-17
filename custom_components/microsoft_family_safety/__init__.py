@@ -52,9 +52,6 @@ from .const import (
     SERVICE_CANCEL_TIME_BONUS,
     SERVICE_RESTORE_TODAY_ONLY,
     SERVICE_SYNC_SITE_LIST,
-    SERVICE_PROBE_APP_POLICY,
-    SERVICE_PROBE_XBOX_SCHEDULE,
-    SERVICE_PROBE_XBOX_UNLINK,
     CONF_ALLOWED_USERS,
     SCREENTIME_PLATFORMS,
 )
@@ -110,15 +107,6 @@ SERVICE_ADD_TIME_BONUS_SCHEMA = child_schema({
 
 SERVICE_CANCEL_TIME_BONUS_SCHEMA = child_schema({
     vol.Optional("platform", default="Xbox"): _platform("Xbox", "Windows"),
-})
-
-SERVICE_PROBE_XBOX_SCHEDULE_SCHEMA = vol.Schema({
-    vol.Required("account_id"): cv.string,
-})
-
-SERVICE_PROBE_APP_POLICY_SCHEMA = vol.Schema({
-    vol.Required("account_id"): cv.string,
-    vol.Required("app_id"): cv.string,
 })
 
 SERVICE_APPROVE_REQUEST_SCHEMA = vol.Schema({
@@ -517,52 +505,6 @@ def _register_services(hass: HomeAssistant) -> None:
                 return result
             return None
         return handler
-
-    async def probe_app_policy(call: ServiceCall) -> dict:
-        """Diagnostic: every candidate read of one app's policy (no writes)."""
-        await async_require_admin(hass, call)
-        coordinator = _get_coordinator(hass, call.data["account_id"])
-        if coordinator is None:
-            raise HomeAssistantError("No Microsoft Family Safety coordinator available")
-        return await coordinator.async_probe_app_policy(
-            call.data["account_id"], call.data["app_id"]
-        )
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_PROBE_APP_POLICY,
-        guard_service(hass, _after_first_data(hass, probe_app_policy)),
-        schema=SERVICE_PROBE_APP_POLICY_SCHEMA,
-        supports_response=SupportsResponse.ONLY,
-    )
-
-    async def probe_xbox_schedule(call: ServiceCall) -> dict:
-        """Diagnostic: the raw xapprove schedule of one child (GET only)."""
-        await async_require_admin(hass, call)
-        coordinator = _get_coordinator(hass, call.data["account_id"])
-        if coordinator is None:
-            raise HomeAssistantError("No Microsoft Family Safety coordinator available")
-        return await coordinator.async_probe_xbox_schedule(call.data["account_id"])
-
-    async def probe_xbox_unlink(call: ServiceCall) -> None:
-        """Diagnostic (fork only): forget the Xbox Family Settings link."""
-        await async_require_admin(hass, call)
-        for coordinator in hass.data.get(DOMAIN, {}).values():
-            xbox_family = getattr(coordinator, "xbox_family", None)
-            if xbox_family is not None:
-                await xbox_family.async_unlink()
-                await coordinator.async_request_refresh()
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_PROBE_XBOX_UNLINK, guard_service(hass, probe_xbox_unlink),
-        schema=vol.Schema({}),
-    )
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_PROBE_XBOX_SCHEDULE,
-        guard_service(hass, _after_first_data(hass, probe_xbox_schedule)),
-        schema=SERVICE_PROBE_XBOX_SCHEDULE_SCHEMA,
-        supports_response=SupportsResponse.ONLY,
-    )
 
     for name, schema, method, extract in services:
         per_child = schema not in (

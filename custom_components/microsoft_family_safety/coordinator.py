@@ -44,8 +44,6 @@ from ._pyfamilysafety_compat import (
 from . import site_sync
 from .api_client import FamilySafetyWebAPI, FamilySafetyWebAPIError
 from .app_pause import AppPauser, app_limit_today
-from .app_policy_probe import async_probe_app_policy
-from .app_usage import EVENT_APP_USAGE, AppUsageGrowthTracker
 from .mobile_overrides import (
     MOBILE_OVERRIDE_ALLOW,
     MOBILE_OVERRIDE_BLOCK,
@@ -87,11 +85,9 @@ from .xbox_family_api import (
 from .const import (
     CONF_SIGNED_IN_AT,
     CONF_STRICT_MODE,
-    CONF_APP_USAGE_SENSORS,
     CONF_XBOX_FEATURES,
     CONF_XBOX_REFRESH_TOKEN,
     DEFAULT_STRICT_MODE,
-    DEFAULT_APP_USAGE_SENSORS,
     DEFAULT_XBOX_FEATURES,
     EVENT_LOCK_REASSERTED,
     CONF_REFRESH_TOKEN,
@@ -102,9 +98,7 @@ from .const import (
     ERROR_AUTH_FAILED,
     ERROR_TOKEN_EXPIRED,
     LEGACY_WEB_AUTH_KEYS,
-    EVENT_REQUEST,
     SCREENTIME_PLATFORMS,
-    EVENT_REQUEST_RESOLVED,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -143,8 +137,6 @@ _RUNTIME_AUTH_KEYS = frozenset({
 })
 #: A saved access token is used at the start only with at least this long left.
 _ACCESS_TOKEN_MIN_LEFT = 600
-#: Polls in a row a pending request must be missing before its id is forgotten.
-_REQUEST_FORGET_POLLS = 3
 #: Locks this integration holds on a platform, with the state before them.
 PLATFORM_HOLD_STORAGE_KEY = f"{DOMAIN}.platform_holds"
 #: Extra time this integration gave (add_time_bonus), per child and platform.
@@ -423,23 +415,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._strict_mode = bool(entry.options.get(CONF_STRICT_MODE, DEFAULT_STRICT_MODE))
         #: hold key -> when strict mode last placed that lock again.
         self._last_reassert: dict[str, datetime] = {}
-        #: request id -> polls in a row it has been missing; None before the
-        #: first poll, which only sets the baseline (a restart is not news).
-        #: An id is forgotten only after _REQUEST_FORGET_POLLS misses, so one
-        #: empty or failed read does not make every open request "new" again.
-        self._seen_request_ids: dict[str, int] | None = None
-        #: request id -> its child's account id, as last listed.
-        self._request_accounts: dict[str, str | None] = {}
-        #: request id -> (outcome, minutes) of an approve_request /
-        #: deny_request sent from here, for the resolved event.
-        self._handled_requests: dict[str, tuple[str, int | None]] = {}
-        #: Request ids a resolved event was fired for (oldest first, capped).
-        self._resolved_requests: dict[str, None] = {}
-        #: How many of each child's most used apps get a usage sensor; 0 = off.
-        self.app_usage_sensors = int(
-            entry.options.get(CONF_APP_USAGE_SENSORS, DEFAULT_APP_USAGE_SENSORS) or 0
-        )
-        self._app_usage_tracker = AppUsageGrowthTracker()
         #: Limits and allowed hours changed for today only (today_only.py).
         self.today_only = TodayOnlyChanges(hass, self, entry.entry_id)
 
@@ -1989,26 +1964,22 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.api is None:
             return False
         try:
-            result = await self.api.approve_pending_request(
+            return await self.api.approve_pending_request(
                 request_id, extension_time * 10
             )
         except ValueError as err:
             await self._async_request_gone("approve", request_id, err)
-            return False
-        self._handled_requests[str(request_id)] = ("approved", int(extension_time) // 60)
-        return result
+        return False
 
     async def async_deny_request(self, request_id: str) -> bool:
         """Deny a pending screen time request."""
         if self.api is None:
             return False
         try:
-            result = await self.api.deny_pending_request(request_id)
+            return await self.api.deny_pending_request(request_id)
         except ValueError as err:
             await self._async_request_gone("deny", request_id, err)
-            return False
-        self._handled_requests[str(request_id)] = ("denied", None)
-        return result
+        return False
 
     async def _async_request_gone(
         self, action: str, request_id: str, err: ValueError
@@ -2817,20 +2788,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cancelled": True,
             "lock_in_force": mobile_lock_of(mobile_platform_entry(state, "Windows")) is not None,
         }
-
-    async def async_probe_xbox_schedule(self, account_id: str) -> dict[str, Any]:
-        """Diagnostic (fork only): the raw xapprove schedule, GET only."""
-        account = self._accounts[self._roster_id(account_id)]
-        xuid = await self._async_xbox_xuid(account)
-        if xuid is None or self.xbox_family is None:
-            raise HomeAssistantError("No Xbox Family Settings link or xuid for this child")
-        return {"schedule": await self.xbox_family.async_get_schedule(xuid)}
-
-    async def async_probe_app_policy(self, account_id: str, app_id: str) -> dict[str, Any]:
-        """Diagnostic: every candidate read of one app's policy, raw (GETs only)."""
-        if not self.web_api:
-            raise HomeAssistantError("Mobile API not initialized")
-        return await async_probe_app_policy(self.web_api, str(account_id), app_id)
 
     # --- Xbox Family Settings API (xapprove) ---------------------------------
     @property
@@ -4172,10 +4129,7 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as err:  # noqa: BLE001 - never fail the poll for it
                 _LOGGER.debug("Platform hold check failed: %r", err)
             self._devices = new_devices
-            if self.app_usage_sensors > 0:
-                self._fire_app_usage_events(accounts_data)
             pending = getattr(self.api, "pending_requests", None) or []
-            self._fire_request_events(pending, accounts_data)
             self._is_retrying_auth = False
             # Today-only changes from an earlier day (Home Assistant was down
             # at midnight, or the clock skipped it) are put back now.
@@ -4209,106 +4163,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug(
                     "Could not persist rotated Family Safety credentials: %s",
                     persist_err,
-                )
-
-    def _fire_request_events(
-        self, pending: list[Any], accounts_data: dict[str, Any]
-    ) -> None:
-        """Fire microsoft_family_safety_request for each request new since the last poll.
-
-        The fields are Microsoft's as pyfamilysafety returns them (puid, id,
-        type, platform, requestedTime, appId / displayName when present);
-        requested_time is passed on as Microsoft gives it, since its unit is
-        not documented.
-        """
-        requests = [r for r in pending if isinstance(r, dict) and r.get("id") is not None]
-        ids = {str(r["id"]) for r in requests}
-        seen = self._seen_request_ids
-        for request in requests:
-            puid = request.get("puid")
-            self._request_accounts[str(request["id"])] = str(puid) if puid is not None else None
-        if seen is not None:
-            # Gone from the list: resolved. One answered from here counts at
-            # once; any other only once it has been missing as long as it
-            # takes to be forgotten, so a failed or empty read is no answer.
-            for request_id, misses in seen.items():
-                if request_id in ids:
-                    continue
-                if (misses == 0 and request_id in self._handled_requests) or (
-                    misses + 1 >= _REQUEST_FORGET_POLLS
-                ):
-                    self._fire_request_resolved(request_id)
-        tracked: dict[str, int] = {request_id: 0 for request_id in ids}
-        for request_id, misses in (seen or {}).items():
-            if request_id not in ids and misses + 1 < _REQUEST_FORGET_POLLS:
-                tracked[request_id] = misses + 1
-        self._seen_request_ids = tracked
-        if seen is None:
-            return
-        for request in requests:
-            if str(request["id"]) in seen:
-                continue
-            puid = request.get("puid")
-            account_id = str(puid) if puid is not None else None
-            account = accounts_data.get(account_id) or accounts_data.get(puid) or {}
-            self.hass.bus.async_fire(
-                EVENT_REQUEST,
-                {
-                    "entry_id": self.entry.entry_id,
-                    "account_id": account_id,
-                    "first_name": account.get("first_name"),
-                    "request_id": str(request["id"]),
-                    "type": request.get("type"),
-                    "platform": request.get("platform"),
-                    "app_id": request.get("appId"),
-                    "app_name": request.get("displayName") or request.get("appName"),
-                    "requested_time": request.get("requestedTime"),
-                },
-            )
-
-    _RESOLVED_MEMORY = 500
-
-    def _fire_request_resolved(self, request_id: str) -> None:
-        """Fire microsoft_family_safety_request_resolved once for a request that left the list.
-
-        ``via`` is ``service`` when approve_request / deny_request answered it
-        from here (``outcome`` approved or denied, ``minutes`` granted), else
-        ``app`` with ``outcome`` unknown: the mobile API does not say how a
-        request answered elsewhere was decided.
-        """
-        if request_id in self._resolved_requests:
-            return
-        self._resolved_requests[request_id] = None
-        while len(self._resolved_requests) > self._RESOLVED_MEMORY:
-            self._resolved_requests.pop(next(iter(self._resolved_requests)))
-        handled = self._handled_requests.pop(request_id, None)
-        outcome, minutes = handled if handled else ("unknown", None)
-        self.hass.bus.async_fire(
-            EVENT_REQUEST_RESOLVED,
-            {
-                "entry_id": self.entry.entry_id,
-                "account_id": self._request_accounts.pop(request_id, None),
-                "request_id": request_id,
-                "outcome": outcome,
-                "minutes": minutes,
-                "via": "service" if handled else "app",
-            },
-        )
-
-    def _fire_app_usage_events(self, accounts_data: dict[str, Any]) -> None:
-        """Fire microsoft_family_safety_app_usage for each app that grew since the last poll."""
-        for account_id, account in accounts_data.items():
-            for grew in self._app_usage_tracker.update(
-                account_id, account.get("screen_time_date") or "", account.get("applications")
-            ):
-                self.hass.bus.async_fire(
-                    EVENT_APP_USAGE,
-                    {
-                        "entry_id": self.entry.entry_id,
-                        "account_id": str(account_id),
-                        "first_name": account.get("first_name"),
-                        **grew,
-                    },
                 )
 
     async def _create_auth_notification(self) -> None:
