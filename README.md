@@ -438,8 +438,6 @@ data:
   platform: "Windows"
 ```
 
-The first `lock_platform` remembers what was in force on that platform: a lock a parent set in the Family Safety app, or extra time. A second `lock_platform` keeps what the first one saved, and it is kept across restarts. `unlock_platform` (or turning the lock switch off) puts it back if it has not run out yet; otherwise, or when nothing was in force, it cancels the lock. On the Xbox, what is in force can only be read with the Xbox Family Settings sign-in linked; without it, unlock cancels.
-
 #### Extra time (Xbox and Windows)
 
 `add_time_bonus` gives a child extra time on the Xbox (`platform: "Xbox"`, the default) or on Windows (`platform: "Windows"`), for some `minutes` (1 to 1440) or `until` a time (at most 24 hours ahead); `cancel_time_bonus` takes it back. Extra time is a window from now: the child may use the platform until it ends, even past the day's limit. It is not added to the day's limit, and a new one replaces the one running.

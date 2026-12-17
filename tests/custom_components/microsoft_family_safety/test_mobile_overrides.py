@@ -604,11 +604,14 @@ async def test_create_loads_the_family_members_together(monkeypatch):
 
 
 async def test_create_reads_the_pending_requests_while_the_members_load(monkeypatch):
-    """FamilySafety.create starts the pending read before the members finish (#100)."""
+    """The family load starts the pending read before the members finish (#100).
+
+    This fork loads the family in _async_load_family() (shared by the normal
+    create and the saved-token start) instead of patching FamilySafety.create.
+    """
     from pyfamilysafety import FamilySafety
     from pyfamilysafety.account import Account
 
-    compat._patch_create_parallel_pending()
     release = asyncio.Event()
     started: list[str] = []
 
@@ -625,12 +628,7 @@ async def test_create_reads_the_pending_requests_while_the_members_load(monkeypa
     api.send_request = AsyncMock(return_value={"json": {"members": []}})
     monkeypatch.setattr(Account, "from_dict", classmethod(_from_dict))
     monkeypatch.setattr(FamilySafety, "_get_pending_requests", _pending)
-    monkeypatch.setattr(
-        "custom_components.microsoft_family_safety._pyfamilysafety_compat."
-        "FamilySafetyAPI.create",
-        AsyncMock(return_value=api),
-    )
-    task = asyncio.ensure_future(FamilySafety.create("token", True, True))
+    task = asyncio.ensure_future(compat._async_load_family(FamilySafety(api), True))
     for _ in range(5):
         await asyncio.sleep(0)
     assert started == ["members", "pending"]

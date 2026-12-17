@@ -16,6 +16,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from custom_components.microsoft_family_safety.api_client import FamilySafetyWebAPIError
 from custom_components.microsoft_family_safety.const import DAY_KEYS, DOMAIN
 from custom_components.microsoft_family_safety.coordinator import (
     FamilySafetyDataUpdateCoordinator,
@@ -214,24 +215,24 @@ async def test_lock_and_unlock_do_not_interleave(coordinator):
 
 @pytest.mark.parametrize(
     ("mobile_error", "expected_calls"),
-    [(asyncio.TimeoutError(), 1), (RuntimeError("status 400"), 7)],
+    [
+        # The mobile client turns a timeout or network error into a transient
+        # FamilySafetyWebAPIError (api_client); this fork has no web fallback.
+        (FamilySafetyWebAPIError("Mobile API request failed", transient=True), 1),
+        (RuntimeError("status 400"), 7),
+    ],
 )
 async def test_write_week_stops_when_mobile_is_unreachable(
     coordinator, mobile_error, expected_calls
 ):
-    """A mobile timeout with no working web fallback stops the week (D-006)."""
+    """A mobile timeout stops the week at the first day (D-006, upstream #107)."""
     calls = []
 
     async def mobile_allowance(*args):
         calls.append(args)
         raise mobile_error
 
-    async def web_allowance(*args):
-        raise RuntimeError("no web cookies")
-
     coordinator.web_api.set_mobile_screentime_allowance = mobile_allowance
-    coordinator.web_api.set_screentime_allowance = web_allowance
-    coordinator._mobile_only = True
     coordinator._set_screentime_allowance = (
         FamilySafetyDataUpdateCoordinator._set_screentime_allowance.__get__(coordinator)
     )

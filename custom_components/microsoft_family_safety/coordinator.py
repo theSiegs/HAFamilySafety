@@ -132,8 +132,6 @@ def _updates_listeners(func):
     return wrapper
 STORAGE_KEY = f"{DOMAIN}.saved_screentime"
 STORAGE_VERSION = 1
-#: The lock or extra time that lock_platform replaced, per child and platform.
-HELD_OVERRIDES_STORAGE_KEY = f"{DOMAIN}.platform_locks"
 AUTH_STORAGE_VERSION = 1
 AUTH_NOTIFICATION_ID = "familysafety_auth_expired"
 ROSTER_NOTIFICATION_ID = "familysafety_roster_error"
@@ -342,8 +340,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._accounts: dict[str, Account] = {}
         self._devices: dict[str, Device] = {}
         self._is_retrying_auth = False
-        # Set when the last mobile schedule write failed at network level.
-        self._mobile_write_unreachable = False
         self._saved_screentime: dict[str, dict[str, Any]] = {}
         #: Accounts whose restore point this coordinator deliberately released
         #: after a fully successful unlock. Only these may be removed from the
@@ -1149,13 +1145,11 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         platform: str,
         override_type: str,
         until: datetime | None = None,
-        entry: dict | None = None,
     ) -> None:
         """Lock (BlockUntil) or unlock (Cancel) a platform on the mobile API.
 
         The target name is read from Microsoft's own list first ("Windows" is
-        also listed as "Desktop"), unless the caller just read the platform's
-        ``entry``. The outcome is decided by the overrides
+        also listed as "Desktop"). The outcome is decided by the overrides
         document the POST answers with; when the POST fails (Microsoft has
         answered HTTP 500 both to overrides it applied and to a cancel it did
         not apply) or answers no document, by reads retried for a few
@@ -1169,10 +1163,9 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         lock = override_type == MOBILE_OVERRIDE_BLOCK
         verb = "lock" if lock else "unlock"
         try:
-            if entry is None:
-                entry = mobile_platform_entry(
-                    await self._async_read_mobile_overrides(child), platform
-                )
+            entry = mobile_platform_entry(
+                await self._async_read_mobile_overrides(child), platform
+            )
         except self._MOBILE_REQUEST_ERRORS as err:
             raise HomeAssistantError(
                 f"Could not read the {platform} overrides, so nothing was sent: "
@@ -2637,19 +2630,19 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise ValueError(f"Account {account_id} not found")
         if self.web_api is None:
             raise HomeAssistantError(
-                f"{platform} extra time needs the Family Safety mobile API, which is not connected yet."
+                "Windows extra time needs the Family Safety mobile API, which is not connected yet."
             )
         child = str(account_id)
         try:
             state = await self._async_read_mobile_overrides(child)
         except self._MOBILE_REQUEST_ERRORS as err:
             raise HomeAssistantError(
-                f"Could not read the {platform} overrides, so {what}: {_describe_error(err)}"
+                f"Could not read the Windows overrides, so {what}: {_describe_error(err)}"
             ) from err
-        entry = mobile_platform_entry(state, platform)
+        entry = mobile_platform_entry(state, "Windows")
         if entry is None:
             raise HomeAssistantError(
-                f"Microsoft lists no {platform} device limits for this child, so {what}."
+                f"Microsoft lists no Windows device limits for this child, so {what}."
             )
         return child, entry
 
@@ -2669,18 +2662,16 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         extra time replaced that lock (``own_lock_replaced``).
         """
         until = dt_util.as_utc(until)
-        child, entry = await self._async_windows_overrides_entry(
-            account_id, "no extra time was given", platform
-        )
+        child, entry = await self._async_windows_overrides_entry(account_id, "no extra time was given")
         lock = mobile_lock_of(entry)
         if lock is not None and not replace_lock:
             raise HomeAssistantError(
-                f"{platform} is locked (until {lock.get('validUntil')}); extra time would "
+                f"Windows is locked (until {lock.get('validUntil')}); extra time would "
                 "lift that lock. Pass replace_lock: true to replace it."
             )
 
         def granted_until(state: Any) -> datetime | None:
-            got = mobile_extra_time_of(mobile_platform_entry(state, platform))
+            got = mobile_extra_time_of(mobile_platform_entry(state, "Windows"))
             return got if got is not None and abs(got - until) <= self._BONUS_TOLERANCE else None
 
         target = str(entry.get("appliesTo"))
@@ -3889,10 +3880,6 @@ class FamilySafetyDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result: dict[str, Any] = {
             "web_browsing": None,
             "screentime_policy": None,
-            # Set before the try so it is always present: the caller hands it to
-            # _async_apply_web_session_state(), whose final session check must
-            # run even when the screen-time read raises below.
-            "web_session_expired": False,
         }
         if not self.web_api:
             return result
